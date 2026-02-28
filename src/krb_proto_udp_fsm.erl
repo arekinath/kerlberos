@@ -79,7 +79,7 @@ start_link(ClientFSM, Realm, Host, Port, RConfig) ->
     firstping = false :: boolean()
     }).
 
--define(udp_options, [binary, {active, true}]).
+-define(udp_options, [binary, inet6, {active, true}]).
 
 init([ClientFSM, Realm, Host, Port, RConfig]) ->
     #{retries := Retries, timeout := Timeout, delay := Delay} = RConfig,
@@ -286,4 +286,3 @@ ping(state_timeout, send, S0 = #?MODULE{realm = Realm}) ->
                                   sendref = undefined,
                                   firstping = true}),
     {next_state, retry, S1}.
-
