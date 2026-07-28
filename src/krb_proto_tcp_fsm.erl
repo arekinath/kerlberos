@@ -73,7 +73,7 @@ start_link(ClientFSM, Realm, Host, Port, RConfig) ->
     timeout :: msecs(),
     delay :: msecs(),
     retries :: integer(),
-    tsock :: gen_tdp:socket() | undefined,
+    tsock :: gen_tcp:socket() | undefined,
     sendref :: undefined | reference(),
     pkt :: undefined | binary(),
     expect = [] :: [atom()]
@@ -82,6 +82,7 @@ start_link(ClientFSM, Realm, Host, Port, RConfig) ->
 -define(tcp_options, [
     {active, true},
     binary,
+    inet6,
     {packet, 4},
     {nodelay, true},
     {keepalive, true}
@@ -286,7 +287,7 @@ err_connect(state_timeout, connect, S0 = #?MODULE{host = H, port = P,
         {error, _} ->
             {next_state, err, S0}
     end.
-    
+
 ping({call, _From}, _Msg, _S0 = #?MODULE{}) ->
     {keep_state_and_data, [postpone]};
 ping(enter, _PrevState, S0 = #?MODULE{tsock = Sock, ping_timeout = T0,

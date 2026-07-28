@@ -35,6 +35,8 @@
     open/1,
     authenticate/4,
     authenticate/3,
+    authenticate_keytab/3,
+    authenticate_keytab/4,
     obtain_ticket/4,
     obtain_ticket/3
     ]).
@@ -93,6 +95,25 @@ authenticate(Pid, Principal, Secret, Options) ->
     {ok, krb_proto:ticket()} | {error, term()}.
 authenticate(Pid, Principal, Secret) ->
     authenticate(Pid, Principal, Secret, #{}).
+
+%% @doc Obtains a TGT using a pre-derived key (e.g. from a keytab) for a
+%%      principal which does not require pre-authentication.
+%%
+%%      The key should be a <code>krb_crypto:base_key()</code> as returned by
+%%      parsing a keytab with <code>krb_mit_keytab:parse/1</code>.
+-spec authenticate_keytab(pid(), principal(), krb_crypto:base_key(),
+                          auth_options()) ->
+    {ok, krb_proto:ticket()} | {error, term()}.
+authenticate_keytab(Pid, Principal, Key, Options) ->
+    gen_server:call(Pid, {authenticate_keytab, Principal, Key, Options},
+                    infinity).
+
+%% @doc Obtains a TGT using a pre-derived key (e.g. from a keytab) for a
+%%      principal which does not require pre-authentication.
+-spec authenticate_keytab(pid(), principal(), krb_crypto:base_key()) ->
+    {ok, krb_proto:ticket()} | {error, term()}.
+authenticate_keytab(Pid, Principal, Key) ->
+    authenticate_keytab(Pid, Principal, Key, #{}).
 
 -type tgs_options() :: #{lifetime => secs(),
                          flags => [krb_proto:kdc_flag()],
@@ -191,6 +212,30 @@ handle_call({authenticate, Princ, Secret, Opts}, _From,
                         aes256_hmac_sha384],
                     C3 = C2#{etypes => NewEtypes},
                     Ret2 = krb_auth_fsm:start_link_and_await(C3, PS0),
+                    {reply, Ret2, S0};
+                _ ->
+                    {reply, Ret, S0}
+            end;
+        _ ->
+            {reply, Ret, S0}
+    end;
+
+handle_call({authenticate_keytab, Princ, Key, Opts}, _From,
+                    S0 = #?MODULE{config = C0, protosrv = PS0, realm = R}) ->
+    C1 = maps:merge(C0, Opts),
+    C2 = C1#{realm => R, principal => Princ, key => Key},
+    Ret = krb_auth_keytab_fsm:start_link_and_await(C2, PS0),
+    case Ret of
+        {error, no_matching_etypes} ->
+            ETypes = maps:get(etypes, C2, krb_crypto:default_etypes()),
+            Members = {lists:member(aes128_hmac_sha256, ETypes),
+                       lists:member(aes256_hmac_sha384, ETypes)},
+            case Members of
+                {A, B} when A or B ->
+                    NewEtypes = ETypes -- [aes128_hmac_sha256,
+                        aes256_hmac_sha384],
+                    C3 = C2#{etypes => NewEtypes},
+                    Ret2 = krb_auth_keytab_fsm:start_link_and_await(C3, PS0),
                     {reply, Ret2, S0};
                 _ ->
                     {reply, Ret, S0}
