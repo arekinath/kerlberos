@@ -135,12 +135,13 @@ ms_usage_a2i(Other) -> error({bad_usage, Other}).
 -type protocol_key() :: {Kc :: binary(), Ke :: binary(), Ki :: binary()}.
 
 -spec default_etypes() -> [etype()].
-default_etypes() ->
-    [aes256_hmac_sha384, aes128_hmac_sha256,
-     aes256_hmac_sha1, aes128_hmac_sha1,
-     des3_sha1, des3_md5, des_sha1,
-     des_md5, des_crc,
-     rc4_hmac_exp, rc4_hmac].
+default_etypes() -> [aes256_hmac_sha1].
+% default_etypes() ->
+%     [aes256_hmac_sha384, aes128_hmac_sha256,
+%      aes256_hmac_sha1, aes128_hmac_sha1,
+%      des3_sha1, des3_md5, des_sha1,
+%      des_md5, des_crc,
+%      rc4_hmac_exp, rc4_hmac].
 
 -spec etype_to_atom(integer()) -> etype().
 etype_to_atom(1) -> des_crc;

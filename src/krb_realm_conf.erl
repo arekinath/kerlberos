@@ -84,8 +84,9 @@ configure(Realm, UserConf) ->
         timeout => 1000,
         retries => 3,
         parallel => 3,
-        ciphers => [aes256_hmac_sha384, aes128_hmac_sha256, aes256_hmac_sha1,
-            aes128_hmac_sha1, des3_sha1],
+        % ciphers => [aes256_hmac_sha384, aes128_hmac_sha256, aes256_hmac_sha1,
+        %     aes128_hmac_sha1, des3_sha1],
+        ciphers => [aes256_hmac_sha1],
         kdc => [],
         ttl => 3600
     },
