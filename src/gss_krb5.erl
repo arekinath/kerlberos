@@ -324,6 +324,24 @@ encrypt_wrap_token(Key, Usage, FlagSet, Seq, Data) ->
     #wrap_token_v2{flags = FlagSet, seq = Seq, ec = byte_size(Padding),
                    rrc = 0, edata = Enc}.
 
+checksum_wrap_token(Key, Usage, FlagSet, Seq, Data) ->
+    Header = encode_token(#wrap_token_v2{
+        flags = FlagSet,
+        seq = Seq,
+        ec = 0,
+        rrc = 0,
+        edata = <<>>
+    }),
+    Plain = iolist_to_binary([Data, Header]),
+    Cksum = krb_crypto:checksum(Key, Plain, #{usage => Usage}),
+    #wrap_token_v2{
+        flags = FlagSet,
+        seq = Seq,
+        ec = byte_size(Cksum),
+        rrc = 0,
+        edata = <<Data/binary, Cksum/binary>>
+    }.
+
 decrypt_wrap_token(Key, Usage, T = #wrap_token_v2{edata = Enc0, ec = EC,
                                                   rrc = RRC}) ->
     Header = encode_token(T#wrap_token_v2{rrc = 0, edata = <<>>}),
@@ -332,6 +350,26 @@ decrypt_wrap_token(Key, Usage, T = #wrap_token_v2{edata = Enc0, ec = EC,
     DataLen = byte_size(Dec0) - byte_size(Header) - EC,
     <<Data:DataLen/binary, 0:EC/unit:8, Header/binary>> = Dec0,
     Data.
+
+verify_wrap_token_mic(
+    Key,
+    Usage,
+    T = #wrap_token_v2{
+        edata = EData0,
+        ec = EC,
+        rrc = RRC
+    }
+) ->
+    Header = encode_token(T#wrap_token_v2{ec = 0, rrc = 0, edata = <<>>}),
+    EData1 = unrotate_bytes(EData0, RRC),
+    DataLen = byte_size(EData1) - EC,
+    <<Data:DataLen/binary, Cksum:EC/binary>> = EData1,
+    Plain = iolist_to_binary([Data, Header]),
+    OurCksum = krb_crypto:checksum(Key, Plain, #{usage => Usage}),
+    case OurCksum =:= Cksum of
+        true -> Data;
+        false -> error({bad_checksum, OurCksum, Cksum})
+    end.
 
 des_pad_block(B) ->
     PadLen = 8 - (byte_size(B) rem 8),
@@ -972,16 +1010,24 @@ get_mic(Message, S0 = #?MODULE{continue = undefined}) ->
 %% A Wrap Token should be transported to the other party without any additional
 %% information.
 -spec wrap(message(), state()) ->
+    {ok, token(), state()}
+    | gss_mechanism:fatal_error().
+wrap(Message, S0) ->
+    #?MODULE{opts = C} = S0,
+    wrap(Message, S0, maps:get(confidentiality, C, true)).
+
+-spec wrap(message(), state(), boolean()) ->
     {ok, token(), state()} |
     gss_mechanism:fatal_error().
-wrap(Message, S0 = #?MODULE{continue = undefined}) ->
+wrap(Message, S0 = #?MODULE{continue = undefined}, Encrypt) ->
     #?MODULE{opts = C, seq = Seq0, party = Party, ikey = IKey,
              ackey = ACKey} = S0,
     Conf = maps:get(confidentiality, C, true),
     Integ = maps:get(integrity, C, true),
-    Conf = true, Integ = true,
+    Integ = true,
     case krb_crypto:key_etype(IKey) of
         K when (K =:= des3_md5) or (K =:= des3_sha1) ->
+            Conf = true,
             TokenRec = encrypt_v1_wrap_token(IKey, Party, Seq0, Message),
             MechData = encode_token(TokenRec),
             Token = gss_token:encode_initial(?'id-mech-krb5', MechData),
@@ -992,7 +1038,10 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
                 acceptor -> gss_acceptor_seal;
                 initiator -> gss_initiator_seal
             end,
-            Flags0 = sets:from_list([sealed]),
+            Flags0 = case Encrypt of
+                true -> sets:from_list([sealed]);
+                false -> sets:new()
+            end,
             Flags1 = case Party of
                 acceptor -> sets:add_element(sent_by_acceptor, Flags0);
                 _ -> Flags0
@@ -1001,10 +1050,20 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
                 undefined -> {IKey, Flags1};
                 _ -> {ACKey, sets:add_element(acceptor_subkey, Flags1)}
             end,
-            TokenRec = encrypt_wrap_token(Key, Usage, Flags2, Seq0, Message),
-            Token = encode_token(TokenRec),
-            S1 = S0#?MODULE{seq = Seq0 + 1},
-            {ok, Token, S1}
+            case Encrypt of
+                true ->
+                    Conf = true,
+                    TokenRec = encrypt_wrap_token(Key, Usage, Flags2, Seq0, Message),
+                    Token = encode_token(TokenRec),
+                    S1 = S0#?MODULE{seq = Seq0 + 1},
+                    {ok, Token, S1};
+                false ->
+                    CKey = krb_crypto:base_key_to_ck_key(Key),
+                    TokenRec = checksum_wrap_token(CKey, Usage, Flags2, Seq0, Message),
+                    Token = encode_token(TokenRec),
+                    S1 = S0#?MODULE{seq = Seq0 + 1},
+                    {ok, Token, S1}
+            end
     end.
 
 %% @doc Validates and unpacks a Wrap token which has been received, returning
@@ -1016,9 +1075,8 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
 unwrap(Token, S0 = #?MODULE{continue = undefined}) ->
     #?MODULE{opts = C, ikey = IKey, ackey = ACKey, rseq = RSeq0,
              party = Party} = S0,
-    Conf = maps:get(confidentiality, C, true),
     Integ = maps:get(integrity, C, true),
-    Conf = true, Integ = true,
+    Integ = true,
     case decode_token(Token) of
         T0 = #wrap_token_v2{flags = Flags, seq = RSeq0} ->
             Usage = case Party of
@@ -1029,12 +1087,26 @@ unwrap(Token, S0 = #?MODULE{continue = undefined}) ->
                 true -> ACKey;
                 false -> IKey
             end,
-            case (catch decrypt_wrap_token(Key, Usage, T0)) of
-                {'EXIT', Reason} ->
-                    {error, {defective_token, Reason}, S0};
-                Message ->
-                    S1 = S0#?MODULE{rseq = RSeq0 + 1},
-                    {ok, Message, S1}
+            case sets:is_element(sealed, Flags) of
+                true ->
+                    Conf = maps:get(confidentiality, C, true),
+                    Conf = true,
+                    case (catch decrypt_wrap_token(Key, Usage, T0)) of
+                        {'EXIT', Reason} ->
+                            {error, {defective_token, Reason}, S0};
+                        Message ->
+                            S1 = S0#?MODULE{rseq = RSeq0 + 1},
+                            {ok, Message, S1}
+                    end;
+                false ->
+                    CKey = krb_crypto:base_key_to_ck_key(Key),
+                    case (catch verify_wrap_token_mic(CKey, Usage, T0)) of
+                        {'EXIT', Reason} ->
+                            {error, {defective_token, Reason}, S0};
+                        Message ->
+                            S1 = S0#?MODULE{rseq = RSeq0 + 1},
+                            {ok, Message, S1}
+                    end
             end;
         #wrap_token_v2{seq = OtherSeq} when OtherSeq < RSeq0 ->
             {error, duplicate_token, S0};
