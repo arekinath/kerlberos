@@ -45,6 +45,7 @@
 
 -export([
     wrap/2,
+    wrap/3,
     unwrap/2,
     get_mic/2,
     verify_mic/3
@@ -295,9 +296,9 @@ verify_mic_token(Key, Usage, T = #mic_token_v2{checksum = Cksum}, Data) ->
     Header = encode_token(T#mic_token_v2{checksum = <<>>}),
     Plain = iolist_to_binary([Data, Header]),
     OurCksum = krb_crypto:checksum(Key, Plain, #{usage => Usage}),
-    if
-        (OurCksum =:= Cksum) -> ok;
-        true -> error({bad_checksum, OurCksum, Cksum})
+    case krb_crypto:const_equal(OurCksum, Cksum) of
+        true -> ok;
+        false -> error({bad_checksum, OurCksum, Cksum})
     end.
 
 encrypt_wrap_token(Key, Usage, FlagSet, Seq, Data) ->
@@ -324,6 +325,24 @@ encrypt_wrap_token(Key, Usage, FlagSet, Seq, Data) ->
     #wrap_token_v2{flags = FlagSet, seq = Seq, ec = byte_size(Padding),
                    rrc = 0, edata = Enc}.
 
+checksum_wrap_token(Key, Usage, FlagSet, Seq, Data) ->
+    Header = encode_token(#wrap_token_v2{
+        flags = FlagSet,
+        seq = Seq,
+        ec = 0,
+        rrc = 0,
+        edata = <<>>
+    }),
+    Plain = iolist_to_binary([Data, Header]),
+    Cksum = krb_crypto:checksum(Key, Plain, #{usage => Usage}),
+    #wrap_token_v2{
+        flags = FlagSet,
+        seq = Seq,
+        ec = byte_size(Cksum),
+        rrc = 0,
+        edata = <<Data/binary, Cksum/binary>>
+    }.
+
 decrypt_wrap_token(Key, Usage, T = #wrap_token_v2{edata = Enc0, ec = EC,
                                                   rrc = RRC}) ->
     Header = encode_token(T#wrap_token_v2{rrc = 0, edata = <<>>}),
@@ -332,6 +351,26 @@ decrypt_wrap_token(Key, Usage, T = #wrap_token_v2{edata = Enc0, ec = EC,
     DataLen = byte_size(Dec0) - byte_size(Header) - EC,
     <<Data:DataLen/binary, 0:EC/unit:8, Header/binary>> = Dec0,
     Data.
+
+verify_wrap_token_mic(
+    Key,
+    Usage,
+    T = #wrap_token_v2{
+        edata = EData0,
+        ec = EC,
+        rrc = RRC
+    }
+) ->
+    Header = encode_token(T#wrap_token_v2{ec = 0, rrc = 0, edata = <<>>}),
+    EData1 = unrotate_bytes(EData0, RRC),
+    DataLen = byte_size(EData1) - EC,
+    <<Data:DataLen/binary, Cksum:EC/binary>> = EData1,
+    Plain = iolist_to_binary([Data, Header]),
+    OurCksum = krb_crypto:checksum(Key, Plain, #{usage => Usage}),
+    case krb_crypto:const_equal(OurCksum, Cksum) of
+        true -> Data;
+        false -> error({bad_checksum, OurCksum, Cksum})
+    end.
 
 des_pad_block(B) ->
     PadLen = 8 - (byte_size(B) rem 8),
@@ -635,28 +674,57 @@ accept(Token, C) ->
 
 accept_req(APReq0, S0 = #?MODULE{opts = C}) ->
     #{keytab := KeyTab} = C,
-    #'AP-REQ'{ticket = Ticket0, 'ap-options' = _APOpts} = APReq0,
+    #'AP-REQ'{ticket = Ticket0, 'ap-options' = APOpts} = APReq0,
     #'Ticket'{realm = Realm, sname = SName} = Ticket0,
     #'PrincipalName'{'name-string' = Service} = SName,
-    %Mutual = maps:get(mutual_auth, C, false),
-    %Mutual = sets:is_element(mutual, APOpts),
+    Mutual = sets:is_element(mutual, APOpts),
     case krb_mit_keytab:filter_for_ticket(KeyTab, Ticket0) of
         {ok, KeySet} ->
             case krb_proto:decrypt(KeySet, kdc_rep_ticket, Ticket0) of
                 {ok, Ticket1} ->
-                    S1 = S0#?MODULE{tkt = Ticket1},
+                    S1 = S0#?MODULE{tkt = Ticket1,
+                                    opts = C#{mutual_auth => Mutual}},
                     #'Ticket'{'enc-part' = ETP} = Ticket1,
                     #'EncTicketPart'{key = TktKey,
+                                     flags = Flags,
                                      crealm = CRealm,
                                      cname = CName,
+                                     starttime = StartTime,
                                      endtime = EndTime} = ETP,
+                    MaxSkew = maps:get(max_skew, C, ?default_max_skew),
+                    NowMs = erlang:system_time(millisecond),
                     NowKrb = unicode:characters_to_list(
+                        krb_proto:system_time_to_krbtime(NowMs, millisecond), utf8),
+                    HiKrb = unicode:characters_to_list(
                         krb_proto:system_time_to_krbtime(
-                            erlang:system_time(millisecond), millisecond), utf8),
+                            NowMs + MaxSkew, millisecond), utf8),
+                    EndKrb = unicode:characters_to_list(EndTime, utf8),
+                    StartKrb = case StartTime of
+                        asn1_NOVALUE -> asn1_NOVALUE;
+                        _ -> unicode:characters_to_list(StartTime, utf8)
+                    end,
+                    Invalid = sets:is_element(invalid, Flags),
+                    Postdated = sets:is_element(postdated, Flags),
                     if
-                        (NowKrb > EndTime) ->
+                        Invalid ->
+                            lager:debug("client presented invalid ticket", []),
+                            init_error(Realm, Service,
+                                'KRB_AP_ERR_TKT_NYV', S1);
+
+                        Postdated ->
+                            lager:debug("client presented postdated ticket", []),
+                            init_error(Realm, Service,
+                                'KRB_AP_ERR_TKT_NYV', S1);
+
+                        (StartKrb =/= asn1_NOVALUE) andalso (StartKrb > HiKrb) ->
+                            lager:debug("client presented not-yet-valid ticket: "
+                                "start = ~p, now = ~p", [StartKrb, NowKrb]),
+                            init_error(Realm, Service,
+                                'KRB_AP_ERR_TKT_NYV', S1);
+
+                        (NowKrb > EndKrb) ->
                             lager:debug("client presented expired ticket: "
-                                "now = ~p, end = ~p", [NowKrb, EndTime]),
+                                "now = ~p, end = ~p", [NowKrb, EndKrb]),
                             init_error(Realm, Service,
                                 'KRB_AP_ERR_TKT_EXPIRED', S1);
 
@@ -740,8 +808,13 @@ accept_auth(A, S0 = #?MODULE{tktkey = TktKey, opts = C,
             CTypeI = krb_crypto:atom_to_ctype(CType),
             case Cksum of
                 asn1_NOVALUE ->
-                    % Some microsoft things do this apparently
-                    accept_send_rep(A, S2);
+                    case maps:get(allow_missing_checksum, C, false) of
+                        true ->
+                            accept_send_rep(A, S2);
+                        false ->
+                            init_error(Realm, Service,
+                                'KRB_AP_ERR_INAPP_CKSUM', S2)
+                    end;
 
                 #'Checksum'{cksumtype = 16#8003, checksum = D0} ->
                     Bindings1 = gss_bindings:encode(Bindings0),
@@ -779,10 +852,10 @@ accept_auth(A, S0 = #?MODULE{tktkey = TktKey, opts = C,
                                                                 when Valid ->
                             OurMic = krb_crypto:checksum(CKey, Bindings1,
                                 #{usage => gss_new_checksum}),
-                            if
-                                Mic =:= OurMic ->
-                                    accept_send_rep(A, S2);
+                            case krb_crypto:const_equal(Mic, OurMic) of
                                 true ->
+                                    accept_send_rep(A, S2);
+                                false ->
                                     init_error(Realm, Service,
                                         'KRB_AP_ERR_BAD_INTEGRITY', S2)
                             end;
@@ -796,12 +869,44 @@ accept_auth(A, S0 = #?MODULE{tktkey = TktKey, opts = C,
                 #'Checksum'{cksumtype = CTypeI, checksum = Ch} ->
                     OurC = krb_crypto:checksum(CKey, <<>>,
                         #{usage => app_data_cksum}),
-                    Ch = OurC,
-                    accept_send_rep(A, S2)
+                    case krb_crypto:const_equal(Ch, OurC) of
+                        true -> accept_send_rep(A, S2);
+                        false ->
+                            init_error(Realm, Service,
+                                'KRB_AP_ERR_BAD_INTEGRITY', S2)
+                    end
             end
     end.
 
-accept_send_rep(A = #'Authenticator'{}, S0 = #?MODULE{opts = C}) ->
+%% Replay detection is supplied by the embedding application, which can
+%% keep a process-wide cache of authenticator timestamps.
+check_replay(Key, C) ->
+    case maps:get(replay_check, C, undefined) of
+        Fun when is_function(Fun, 1) ->
+            case Fun(Key) of
+                duplicate -> duplicate;
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end.
+
+accept_send_rep(A = #'Authenticator'{ctime = CTime, cusec = CUSec},
+                S0 = #?MODULE{opts = C, us = {Realm, SName},
+                              them = {CRealm, CName}}) ->
+    #'PrincipalName'{'name-string' = Service} = SName,
+    ReplayKey = {CRealm, CName,
+                 unicode:characters_to_binary(CTime, utf8), CUSec,
+                 Realm, Service},
+    case check_replay(ReplayKey, C) of
+        duplicate ->
+            lager:debug("replayed authenticator for ~p/~p", [Realm, CName]),
+            init_error(Realm, Service, 'KRB_AP_ERR_REPEAT', S0);
+        ok ->
+            accept_send_rep_ok(A, S0)
+    end.
+
+accept_send_rep_ok(A = #'Authenticator'{}, S0 = #?MODULE{opts = C}) ->
     Mutual = maps:get(mutual_auth, C, false),
     case Mutual of
         false ->
@@ -972,16 +1077,24 @@ get_mic(Message, S0 = #?MODULE{continue = undefined}) ->
 %% A Wrap Token should be transported to the other party without any additional
 %% information.
 -spec wrap(message(), state()) ->
+    {ok, token(), state()}
+    | gss_mechanism:fatal_error().
+wrap(Message, S0) ->
+    #?MODULE{opts = C} = S0,
+    wrap(Message, S0, maps:get(confidentiality, C, true)).
+
+-spec wrap(message(), state(), boolean()) ->
     {ok, token(), state()} |
     gss_mechanism:fatal_error().
-wrap(Message, S0 = #?MODULE{continue = undefined}) ->
+wrap(Message, S0 = #?MODULE{continue = undefined}, Encrypt) ->
     #?MODULE{opts = C, seq = Seq0, party = Party, ikey = IKey,
              ackey = ACKey} = S0,
     Conf = maps:get(confidentiality, C, true),
     Integ = maps:get(integrity, C, true),
-    Conf = true, Integ = true,
+    Integ = true,
     case krb_crypto:key_etype(IKey) of
         K when (K =:= des3_md5) or (K =:= des3_sha1) ->
+            Conf = true,
             TokenRec = encrypt_v1_wrap_token(IKey, Party, Seq0, Message),
             MechData = encode_token(TokenRec),
             Token = gss_token:encode_initial(?'id-mech-krb5', MechData),
@@ -992,7 +1105,10 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
                 acceptor -> gss_acceptor_seal;
                 initiator -> gss_initiator_seal
             end,
-            Flags0 = sets:from_list([sealed]),
+            Flags0 = case Encrypt of
+                true -> sets:from_list([sealed]);
+                false -> sets:new()
+            end,
             Flags1 = case Party of
                 acceptor -> sets:add_element(sent_by_acceptor, Flags0);
                 _ -> Flags0
@@ -1001,10 +1117,20 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
                 undefined -> {IKey, Flags1};
                 _ -> {ACKey, sets:add_element(acceptor_subkey, Flags1)}
             end,
-            TokenRec = encrypt_wrap_token(Key, Usage, Flags2, Seq0, Message),
-            Token = encode_token(TokenRec),
-            S1 = S0#?MODULE{seq = Seq0 + 1},
-            {ok, Token, S1}
+            case Encrypt of
+                true ->
+                    Conf = true,
+                    TokenRec = encrypt_wrap_token(Key, Usage, Flags2, Seq0, Message),
+                    Token = encode_token(TokenRec),
+                    S1 = S0#?MODULE{seq = Seq0 + 1},
+                    {ok, Token, S1};
+                false ->
+                    CKey = krb_crypto:base_key_to_ck_key(Key),
+                    TokenRec = checksum_wrap_token(CKey, Usage, Flags2, Seq0, Message),
+                    Token = encode_token(TokenRec),
+                    S1 = S0#?MODULE{seq = Seq0 + 1},
+                    {ok, Token, S1}
+            end
     end.
 
 %% @doc Validates and unpacks a Wrap token which has been received, returning
@@ -1016,9 +1142,8 @@ wrap(Message, S0 = #?MODULE{continue = undefined}) ->
 unwrap(Token, S0 = #?MODULE{continue = undefined}) ->
     #?MODULE{opts = C, ikey = IKey, ackey = ACKey, rseq = RSeq0,
              party = Party} = S0,
-    Conf = maps:get(confidentiality, C, true),
     Integ = maps:get(integrity, C, true),
-    Conf = true, Integ = true,
+    Integ = true,
     case decode_token(Token) of
         T0 = #wrap_token_v2{flags = Flags, seq = RSeq0} ->
             Usage = case Party of
@@ -1029,12 +1154,26 @@ unwrap(Token, S0 = #?MODULE{continue = undefined}) ->
                 true -> ACKey;
                 false -> IKey
             end,
-            case (catch decrypt_wrap_token(Key, Usage, T0)) of
-                {'EXIT', Reason} ->
-                    {error, {defective_token, Reason}, S0};
-                Message ->
-                    S1 = S0#?MODULE{rseq = RSeq0 + 1},
-                    {ok, Message, S1}
+            case sets:is_element(sealed, Flags) of
+                true ->
+                    Conf = maps:get(confidentiality, C, true),
+                    Conf = true,
+                    case (catch decrypt_wrap_token(Key, Usage, T0)) of
+                        {'EXIT', Reason} ->
+                            {error, {defective_token, Reason}, S0};
+                        Message ->
+                            S1 = S0#?MODULE{rseq = RSeq0 + 1},
+                            {ok, Message, S1}
+                    end;
+                false ->
+                    CKey = krb_crypto:base_key_to_ck_key(Key),
+                    case (catch verify_wrap_token_mic(CKey, Usage, T0)) of
+                        {'EXIT', Reason} ->
+                            {error, {defective_token, Reason}, S0};
+                        Message ->
+                            S1 = S0#?MODULE{rseq = RSeq0 + 1},
+                            {ok, Message, S1}
+                    end
             end;
         #wrap_token_v2{seq = OtherSeq} when OtherSeq < RSeq0 ->
             {error, duplicate_token, S0};
@@ -1144,5 +1283,27 @@ rotate_bytes_wrap_test() ->
     Bytes0 = <<1,2,3,4,5,6,7,8>>,
     ?assertMatch(<<6,7,8,1,2,3,4,5>>, rotate_bytes(Bytes0, 11)),
     ?assertMatch(Bytes0, unrotate_bytes(<<6,7,8,1,2,3,4,5>>, 11)).
+
+integrity_only_wrap_test() ->
+    Key = #krb_base_key{etype = aes128_hmac_sha1,
+                        key = crypto:strong_rand_bytes(16)},
+    Opts = #{confidentiality => false, integrity => true},
+    S0 = #?MODULE{party = initiator, opts = Opts, ikey = Key, ackey = Key,
+                  seq = 0, rseq = 0},
+    {ok, Token, _} = wrap(<<"hello">>, S0, false),
+    S1 = S0#?MODULE{party = acceptor},
+    ?assertMatch({ok, <<"hello">>, _}, unwrap(Token, S1)).
+
+const_equal_test() ->
+    ?assert(krb_crypto:const_equal(<<1,2,3>>, <<1,2,3>>)),
+    ?assertNot(krb_crypto:const_equal(<<1,2,3>>, <<1,2,4>>)),
+    ?assertNot(krb_crypto:const_equal(<<1,2>>, <<1,2,3>>)).
+
+replay_callback_test() ->
+    ?assertEqual(ok, check_replay(replay, #{})),
+    ?assertEqual(duplicate,
+                 check_replay(replay, #{replay_check => fun(_) -> duplicate end})),
+    ?assertEqual(ok,
+                 check_replay(replay, #{replay_check => fun(_) -> ok end})).
 
 -endif.

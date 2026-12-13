@@ -61,7 +61,7 @@ filter_for_ticket(KeyTab, #'Ticket'{realm = Realm, sname = SvcName,
     Matches = lists:filter(fun
         (#{realm := KRealm, principal := KName, version := KVersion}) when
             (KRealm =:= Realm) and (KName =:= Name) and
-            (Version =:= KVersion) -> true;
+            ((Version =:= KVersion) orelse (KVersion =:= 0)) -> true;
         (_) -> false
     end, KeyTab),
     case Matches of
@@ -75,7 +75,7 @@ file(Filename) ->
     case file:read_file(Filename) of
         {ok, Data} ->
             parse(Data);
-        Err = {err, _} ->
+        Err = {error, _} ->
             Err
     end.
 
@@ -108,10 +108,17 @@ parse_next(<<Len:32/big-signed, Rec:(abs(Len))/binary, Rest/binary>>)
         timestamp => krb_proto:system_time_to_krbtime(Timestamp, second),
         version => KeyVersion
     },
-    ET = krb_crypto:etype_to_atom(EncType),
-    Key = #krb_base_key{etype = ET, key = KeyData},
-    KD2 = KD1#{key => Key},
-    [KD2 | parse_next(Rest)].
+    case catch krb_crypto:etype_to_atom(EncType) of
+        ET when is_atom(ET) ->
+            Key = #krb_base_key{etype = ET, key = KeyData},
+            KD2 = KD1#{key => Key},
+            [KD2 | parse_next(Rest)];
+        _Unsupported ->
+            %% Keep the rest of the keytab usable even if it contains an
+            %% enctype this implementation does not support (for example
+            %% Camellia).
+            parse_next(Rest)
+    end.
 
 parse_principal(<<Count:16/big, Rem0/binary>>) ->
     <<RealmLen:16/big, Realm:(RealmLen)/binary, Rem1/binary>> = Rem0,
@@ -152,5 +159,44 @@ TVBMRS5DT00ABGhvc3QAD2tkYy5leGFtcGxlLmNvbQAAAAFguBTeAgADAAjlpEk3em4qvAAAAAI=">>)
     ?assertMatch([aes128_hmac_sha1,aes128_hmac_sha256,aes256_hmac_sha1,
                   aes256_hmac_sha384,des3_sha1,des_md5,des_sha1,rc4_hmac],
         lists:usort([ET || #{key := #krb_base_key{etype = ET}} <- Ents])).
+
+keytab_entry(EncType, KeyVersion, KeyData) ->
+    Realm = <<"EXAMPLE.COM">>,
+    Name1 = <<"host">>,
+    Name2 = <<"kdc.example.com">>,
+    Rec = <<2:16/big,
+            (byte_size(Realm)):16/big, Realm/binary,
+            (byte_size(Name1)):16/big, Name1/binary,
+            (byte_size(Name2)):16/big, Name2/binary,
+            1:32/big, 0:32/big, KeyVersion,
+            EncType:16/big,
+            (byte_size(KeyData)):16/big, KeyData/binary>>,
+    <<(byte_size(Rec)):32/big-signed, Rec/binary>>.
+
+keytab(Entries) ->
+    <<5, 2, (iolist_to_binary(Entries))/binary>>.
+
+unsupported_enctype_skipped_test() ->
+    Data = keytab([keytab_entry(16#12, 1, <<0:128>>),
+                   keytab_entry(16#9999, 1, <<0:128>>),
+                   keytab_entry(16#11, 1, <<0:128>>)]),
+    {ok, Ents} = parse(Data),
+    ?assertEqual([aes256_hmac_sha1, aes128_hmac_sha1],
+                 [ET || #{key := #krb_base_key{etype = ET}} <- Ents]).
+
+kvno_wildcard_test() ->
+    Key = #krb_base_key{etype = aes256_hmac_sha1, key = <<0:256>>},
+    KT = [#{realm => "EXAMPLE.COM",
+            principal => ["host", "kdc.example.com"],
+            version => 0,
+            key => Key}],
+    Ticket = #'Ticket'{
+        realm = "EXAMPLE.COM",
+        sname = #'PrincipalName'{'name-string' = ["host", "kdc.example.com"]},
+        'enc-part' = #'EncryptedData'{kvno = 7}},
+    ?assertMatch({ok, [_]}, filter_for_ticket(KT, Ticket)).
+
+file_missing_test() ->
+    ?assertEqual({error, enoent}, file("/nonexistent/kerlberos-test.keytab")).
 
 -endif.
