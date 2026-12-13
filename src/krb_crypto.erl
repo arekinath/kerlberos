@@ -42,6 +42,7 @@
     base_key_to_ck_key/1,
     key_etype/1,
     key_ctype/1,
+    const_equal/2,
     random_to_key/1]).
 
 -export([base_key_to_triad/2]).
@@ -450,9 +451,9 @@ one_time(rc4_hmac, Key, Data, Opts = #{encrypt := false}) ->
     PlainPart = crypto:crypto_one_time(rc4, K3, EncPart, false),
     <<Confounder:8/binary, Plain/binary>> = PlainPart,
     OurMAC = crypto:mac(hmac, md5, K2, [Confounder, Plain]),
-    if
-        (OurMAC =:= MAC) -> ok;
-        true -> error({bad_mac, OurMAC, MAC})
+    case const_equal(OurMAC, MAC) of
+        true -> ok;
+        false -> error({bad_mac, OurMAC, MAC})
     end,
     Plain;
 one_time(E, _, _, _) -> error({unknown_etype, E}).
@@ -503,9 +504,9 @@ de_mac_then_encrypt({_Kc, Ke, Ki}, IV, Data, Spec = #cryptspec{}) ->
     <<Confounder:BlockSize/binary, MAC:MacLength/binary, PaddedData/binary>> = PostMAC,
     PreMAC = <<Confounder/binary, 0:MacLength/unit:8, PaddedData/binary>>,
     OurMAC = erlang:apply(MacMod, MacFun, MacArgs ++ [Ki, PreMAC, MacLength]),
-    if
-        (OurMAC =:= MAC) -> ok;
-        true -> error({bad_mac, OurMAC, MAC})
+    case const_equal(OurMAC, MAC) of
+        true -> ok;
+        false -> error({bad_mac, OurMAC, MAC})
     end,
     PaddedData.
 
@@ -518,9 +519,9 @@ de_encrypt_and_mac({_Kc, Ke, Ki}, IV, Data, Spec = #cryptspec{}) ->
     <<Enc:EncLen/binary, HMAC/binary>> = Data,
     PreMAC = erlang:apply(EncMod, EncFun, EncArgs ++ [Ke, IV, Enc, false]),
     OurHMAC = erlang:apply(MacMod, MacFun, MacArgs ++ [Ki, PreMAC, MacLength]),
-    if
-        (OurHMAC =:= HMAC) -> ok;
-        true -> error({bad_mac, OurHMAC, HMAC})
+    case const_equal(OurHMAC, HMAC) of
+        true -> ok;
+        false -> error({bad_mac, OurHMAC, HMAC})
     end,
     <<_Confounder:BlockSize/binary, Plain/binary>> = PreMAC,
     Plain.
@@ -534,9 +535,9 @@ de_encrypt_then_mac({_Kc, Ke, Ki}, IV, Data, Spec = #cryptspec{}) ->
     <<Enc:EncLen/binary, HMAC/binary>> = Data,
     IVEnc = iolist_to_binary([IV, Enc]),
     OurHMAC = erlang:apply(MacMod, MacFun, MacArgs ++ [Ki, IVEnc, MacLength]),
-    if
-        (OurHMAC =:= HMAC) -> ok;
-        true -> error({bad_mac, OurHMAC, HMAC})
+    case const_equal(OurHMAC, HMAC) of
+        true -> ok;
+        false -> error({bad_mac, OurHMAC, HMAC})
     end,
     PreMAC = erlang:apply(EncMod, EncFun, EncArgs ++ [Ke, IV, Enc, false]),
     <<_Confounder:BlockSize/binary, Plain/binary>> = PreMAC,
@@ -879,6 +880,21 @@ crc(State, N, B) ->
     State2 = element(Idx + 1, ?crc_table) bxor (State bsr 8),
     crc(State2, N+1, B).
 
+-spec const_equal(binary(), binary()) -> boolean().
+const_equal(A, B) when is_binary(A), is_binary(B),
+                       byte_size(A) =:= byte_size(B) ->
+    case erlang:function_exported(crypto, hash_equals, 2) of
+        true -> crypto:hash_equals(A, B);
+        false -> const_equal_bytes(A, B, 0)
+    end;
+const_equal(_, _) ->
+    false.
+
+const_equal_bytes(<<>>, <<>>, Acc) ->
+    Acc =:= 0;
+const_equal_bytes(<<A, ARest/binary>>, <<B, BRest/binary>>, Acc) ->
+    const_equal_bytes(ARest, BRest, Acc bor (A bxor B)).
+
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
@@ -1045,5 +1061,12 @@ pcap_4_test() ->
     BaseKey = string_to_key(aes128_hmac_sha256, <<"root">>, <<"EXAMPLE.COMroot">>),
     Input = base64:decode(<<"MBqgERgPMjAyMTA1MTgwNDE2NTNaoQUCAwr2Cg==">>),
     ?assertMatch(Input, decrypt(BaseKey, Output, #{usage => as_req_pa_enc_ts})).
+
+const_equal_test() ->
+    ?assert(const_equal(<<1,2,3>>, <<1,2,3>>)),
+    ?assertNot(const_equal(<<1,2,3>>, <<1,2,4>>)),
+    ?assertNot(const_equal(<<1,2>>, <<1,2,3>>)),
+    ?assert(const_equal_bytes(<<1,2,3>>, <<1,2,3>>, 0)),
+    ?assertNot(const_equal_bytes(<<1,2,3>>, <<1,2,4>>, 0)).
 
 -endif.
